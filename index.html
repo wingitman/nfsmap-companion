@@ -129,9 +129,22 @@ function startGps() {
   if (watchId != null) return;
   if (!("geolocation" in navigator)) { setGps("none", "bad"); return; }
   setGps("waiting", "warn");
+  const startedAt = Date.now();
+  log("requesting location");
   watchId = navigator.geolocation.watchPosition(onPosition, onPositionError,
     { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 });
+  // If nothing at all comes back, iOS is most likely blocking location for Bluefy.
+  setTimeout(() => {
+    if (watchId != null && !lastPos) {
+      setGps("no reply", "bad");
+      log("No location after 10 s (" + Math.round((Date.now() - startedAt) / 1000) + " s). Check iPhone " +
+          "Settings > Privacy & Security > Location Services is on, and Settings > Bluefy > Location = " +
+          "While Using + Precise Location on. Then reload this page.");
+    }
+  }, 10000);
 }
+
+function stopGpsIfIdle() { if (!wantConnected) stopGps(); }
 
 function stopGps() {
   if (watchId != null) navigator.geolocation.clearWatch(watchId);
@@ -183,16 +196,16 @@ async function connect() {
     setBle("unsupported", "bad");
     return;
   }
+  startGps();          // ask for location first, synchronously inside the tap, so iOS shows its prompt
   try {
     device = await navigator.bluetooth.requestDevice({
       filters: [{ services: [SVC_UUID] }, { namePrefix: "NFSMAP" }],
       optionalServices: [SVC_UUID],
     });
-  } catch (e) { log("no device chosen: " + e.message); return; }
+  } catch (e) { log("no device chosen: " + e.message); stopGpsIfIdle(); return; }
   device.addEventListener("gattserverdisconnected", onDisconnected);
   wantConnected = true;
   $("connect").textContent = "DISCONNECT"; $("connect").classList.add("on");
-  startGps();          // ask for location in the same tap, so iOS shows its prompt
   keepAwake(true);
   try { await gattConnect(); }
   catch (e) { log("connect failed: " + e.message); scheduleReconnect(1000); }
