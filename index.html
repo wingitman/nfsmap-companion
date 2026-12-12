@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#04191c">
+<title>NFSMAP companion</title>
+<!--
+  Sends the phone's GPS position to the NFSMAP board over Bluetooth LE.
+  Open in the Bluefy browser on iOS (or Chrome on Android/desktop), tap Connect,
+  pick "NFSMAP", allow location. Keep this page in the foreground while driving.
+  Protocol: docs/nfsmap.md in the firmware repo. Source of truth: companion/index.html.
+-->
+<style>
+  :root { --bg:#04191c; --panel:#0a2a2e; --line:#1d5a60; --road:#7fd3d8; --route:#aac8ff; --warn:#ffb347; --bad:#ff5a5a; --ok:#5dff8a; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; background:var(--bg); color:#dff; font:16px/1.35 -apple-system, system-ui, sans-serif; }
+  body { padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom)); }
+  h1 { margin:0 0 12px; font-size:22px; letter-spacing:3px; color:var(--route); font-style:italic; }
+  button { width:100%; padding:18px; font-size:20px; font-weight:700; letter-spacing:2px; border:2px solid var(--route);
+           border-radius:10px; background:var(--panel); color:var(--route); }
+  button:active { background:var(--line); }
+  button.on { border-color:var(--bad); color:var(--bad); }
+  .grid { display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin:14px 0; }
+  .cell { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .cell.wide { grid-column: 1 / 3; }
+  .k { font-size:12px; color:#8bb; text-transform:uppercase; letter-spacing:1px; }
+  .v { font-size:22px; font-variant-numeric: tabular-nums; color:#fff; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  #log { font:12px/1.3 ui-monospace, Menlo, monospace; color:#8bb; white-space:pre-wrap; max-height:30vh; overflow:auto; }
+  .foot { font-size:12px; color:#699; margin-top:12px; }
+</style>
+</head>
+<body>
+<h1>NFSMAP</h1>
+<button id="connect">CONNECT</button>
+
+<div class="grid">
+  <div class="cell"><div class="k">Board</div><div class="v" id="ble">-</div></div>
+  <div class="cell"><div class="k">GPS</div><div class="v" id="gps">-</div></div>
+  <div class="cell wide"><div class="k">Position</div><div class="v" id="pos">-</div></div>
+  <div class="cell"><div class="k">Speed</div><div class="v" id="spd">-</div></div>
+  <div class="cell"><div class="k">Course</div><div class="v" id="crs">-</div></div>
+  <div class="cell"><div class="k">Accuracy</div><div class="v" id="acc">-</div></div>
+  <div class="cell"><div class="k">Fix rate</div><div class="v" id="rate">-</div></div>
+  <div class="cell"><div class="k">Sent</div><div class="v" id="sent">0</div></div>
+  <div class="cell"><div class="k">Errors</div><div class="v" id="errs">0</div></div>
+</div>
+<div id="log"></div>
+<div class="foot">Keep this page open and the phone unlocked while driving. Map data © OpenStreetMap contributors.</div>
+
+<script>
+"use strict";
+// Must match apps/nfsmap/main/ble_gps.h
+const SVC_UUID = "13c4ac4f-934c-452e-9ba3-8a63daced634";
+const FIX_UUID = "0cb7c64c-609b-48c6-bb52-fbfb0ca77a67";
+const SPEED_INVALID = 0xFFFF, COURSE_INVALID = 0xFFFF;
+const RESEND_MS = 1000;   // resend the last fix if the GPS is quiet, so the board knows we're alive
+
+const $ = id => document.getElementById(id);
+const logEl = $("log");
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  logEl.textContent = `${t} ${msg}\n` + logEl.textContent.slice(0, 4000);
+}
+
+let device = null, chr = null, wantConnected = false, reconnectTimer = null;
+let watchId = null, lastPos = null, lastSentAt = 0, seq = 0, sent = 0, errs = 0, busy = false;
+const fixTimes = [];
+
+function setBle(text, cls) { $("ble").textContent = text; $("ble").className = "v " + (cls || ""); }
+function setGps(text, cls) { $("gps").textContent = text; $("gps").className = "v " + (cls || ""); }
+
+function encode(pos) {
+  const c = pos.coords;
+  const buf = new ArrayBuffer(20), dv = new DataView(buf);
+  dv.setInt32(0, Math.round(c.latitude * 1e7), true);
+  dv.setInt32(4, Math.round(c.longitude * 1e7), true);
+  const spd = (c.speed == null || !(c.speed >= 0)) ? SPEED_INVALID : Math.min(0xFFFE, Math.round(c.speed * 100));
+  dv.setUint16(8, spd, true);
+  const hdg = (c.heading == null || !(c.heading >= 0) || spd === SPEED_INVALID) ? COURSE_INVALID
+            : Math.round(c.heading * 100) % 36000;
+  dv.setUint16(10, hdg, true);
+  dv.setUint16(12, Math.min(0xFFFF, Math.round((c.accuracy || 0) * 10)), true);
+  seq = (seq + 1) & 0xFFFF;
+  dv.setUint16(14, seq, true);
+  dv.setUint32(16, Math.floor(pos.timestamp) >>> 0, true);
+  return buf;
+}
+
+async function send(pos) {
+  if (!chr || busy) return;           // latest-wins: drop if a write is still in flight
+  busy = true;
+  try {
+    const data = encode(pos);
+    // Bluefy has no writeValueWithoutResponse; at ~1 Hz a write with response is fine.
+    if (chr.writeValueWithResponse) await chr.writeValueWithResponse(data);
+    else await chr.writeValue(data);
+    sent++; lastSentAt = Date.now(); $("sent").textContent = sent;
+  } catch (e) {
+    errs++; $("errs").textContent = errs;
+    log("write failed: " + e.message);
+  } finally {
+    busy = false;
+  }
+}
+
+function onPosition(pos) {
+  lastPos = pos;
+  const c = pos.coords, now = Date.now();
+  fixTimes.push(now);
+  while (fixTimes.length && now - fixTimes[0] > 10000) fixTimes.shift();
+  setGps(c.accuracy <= 20 ? "good" : c.accuracy <= 50 ? "fair" : "poor",
+         c.accuracy <= 20 ? "ok" : c.accuracy <= 50 ? "warn" : "bad");
+  $("pos").textContent = `${c.latitude.toFixed(6)}, ${c.longitude.toFixed(6)}`;
+  $("spd").textContent = (c.speed != null && c.speed >= 0) ? `${(c.speed * 2.23694).toFixed(1)} mph` : "-";
+  $("crs").textContent = (c.heading != null && c.heading >= 0) ? `${c.heading.toFixed(0)}°` : "-";
+  $("acc").textContent = `±${c.accuracy.toFixed(0)} m`;
+  $("rate").textContent = `${(fixTimes.length / 10).toFixed(1)} Hz`;
+  send(pos);
+}
+
+function onPositionError(e) {
+  setGps(e.code === 1 ? "denied" : "error", "bad");
+  log(`location error ${e.code}: ${e.message}`);
+}
+
+function startGps() {
+  if (watchId != null) return;
+  if (!("geolocation" in navigator)) { setGps("none", "bad"); return; }
+  setGps("waiting", "warn");
+  watchId = navigator.geolocation.watchPosition(onPosition, onPositionError,
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 });
+}
+
+function stopGps() {
+  if (watchId != null) navigator.geolocation.clearWatch(watchId);
+  watchId = null;
+  setGps("-");
+}
+
+setInterval(() => {
+  if (lastPos && chr && Date.now() - lastSentAt >= RESEND_MS) send(lastPos);
+}, 250);
+
+async function keepAwake(on) {
+  try {
+    if (navigator.bluetooth && navigator.bluetooth.setScreenDimEnabled) {
+      navigator.bluetooth.setScreenDimEnabled(!on);   // Bluefy-specific
+    } else if (on && navigator.wakeLock) {
+      await navigator.wakeLock.request("screen");
+    }
+  } catch (e) { log("keep-awake: " + e.message); }
+}
+
+async function gattConnect() {
+  setBle("connecting", "warn");
+  const server = await device.gatt.connect();
+  const svc = await server.getPrimaryService(SVC_UUID);
+  chr = await svc.getCharacteristic(FIX_UUID);
+  setBle("connected", "ok");
+  log("connected to " + (device.name || device.id));
+}
+
+function scheduleReconnect(delay) {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(async () => {
+    if (!wantConnected || !device) return;
+    try { await gattConnect(); }
+    catch (e) { log("reconnect failed: " + e.message); scheduleReconnect(Math.min(delay * 2, 10000)); }
+  }, delay);
+}
+
+function onDisconnected() {
+  chr = null; busy = false;
+  if (wantConnected) { setBle("lost - retrying", "bad"); log("disconnected, retrying"); scheduleReconnect(500); }
+  else setBle("-");
+}
+
+async function connect() {
+  if (!navigator.bluetooth) {
+    log("No Web Bluetooth here. On iPhone, open this page in the Bluefy app.");
+    setBle("unsupported", "bad");
+    return;
+  }
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [SVC_UUID] }, { namePrefix: "NFSMAP" }],
+      optionalServices: [SVC_UUID],
+    });
+  } catch (e) { log("no device chosen: " + e.message); return; }
+  device.addEventListener("gattserverdisconnected", onDisconnected);
+  wantConnected = true;
+  $("connect").textContent = "DISCONNECT"; $("connect").classList.add("on");
+  startGps();          // ask for location in the same tap, so iOS shows its prompt
+  keepAwake(true);
+  try { await gattConnect(); }
+  catch (e) { log("connect failed: " + e.message); scheduleReconnect(1000); }
+}
+
+function disconnect() {
+  wantConnected = false;
+  clearTimeout(reconnectTimer);
+  if (device && device.gatt.connected) device.gatt.disconnect();
+  chr = null;
+  stopGps();
+  keepAwake(false);
+  setBle("-");
+  $("connect").textContent = "CONNECT"; $("connect").classList.remove("on");
+}
+
+$("connect").addEventListener("click", () => wantConnected ? disconnect() : connect());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && wantConnected) {
+    keepAwake(true);
+    if (device && !device.gatt.connected) scheduleReconnect(100);
+  }
+});
+if (!navigator.bluetooth) log("Web Bluetooth not available. On iPhone, open this page in Bluefy.");
+</script>
+</body>
+</html>
