@@ -156,15 +156,25 @@ setInterval(() => {
   if (lastPos && chr && Date.now() - lastSentAt >= RESEND_MS) send(lastPos);
 }, 250);
 
+// Keep the screen on while connected: a web page stops sending once the phone sleeps.
+// Re-applied every 30 s because Bluefy may never fire "visible" after an interruption.
+let wakeLock = null, keepAwakeMethod = "";
 async function keepAwake(on) {
   try {
+    let method = "none";
     if (navigator.bluetooth && navigator.bluetooth.setScreenDimEnabled) {
       navigator.bluetooth.setScreenDimEnabled(!on);   // Bluefy-specific
-    } else if (on && navigator.wakeLock) {
-      await navigator.wakeLock.request("screen");
+      method = "Bluefy setScreenDimEnabled";
     }
+    if (navigator.wakeLock) {
+      if (on && (!wakeLock || wakeLock.released)) wakeLock = await navigator.wakeLock.request("screen");
+      if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+      method = method === "none" ? "wakeLock" : method + " + wakeLock";
+    }
+    if (on && method !== keepAwakeMethod) { keepAwakeMethod = method; log("keep-awake: " + method); }
   } catch (e) { log("keep-awake: " + e.message); }
 }
+setInterval(() => { if (wantConnected) keepAwake(true); }, 30000);
 
 async function gattConnect() {
   setBle("connecting", "warn");
